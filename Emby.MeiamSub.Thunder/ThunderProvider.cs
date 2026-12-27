@@ -368,6 +368,12 @@ namespace Emby.MeiamSub.Thunder
                 Name, pending.Count, sw.ElapsedMilliseconds, chiCount, nonChiCount, invalidCount);
         }
 
+        private sealed class ProbeReadResult
+        {
+            public byte[] Data { get; set; }
+            public bool Truncated { get; set; }
+        }
+
         private async Task<SubtitleProbeInfo> ProbeSingleSubtitleAsync(
             ThunderCandidate candidate,
             CancellationToken cancellationToken)
@@ -389,17 +395,16 @@ namespace Emby.MeiamSub.Thunder
                     return new SubtitleProbeInfo { ProbeSucceeded = false };
                 }
 
-                byte[] data;
-                bool truncated;
+                ProbeReadResult readResult;
                 using (var content = response.Content)
                 {
-                    data = await ReadBytesWithLimitAsync(content, MaxProbeBytes, cancellationToken, out truncated);
+                    readResult = await ReadBytesWithLimitAsync(content, MaxProbeBytes, cancellationToken);
                 }
 
                 var format = NormalizeFormat(candidate.Ext) ?? SRT;
-                var decodedText = DecodeSubtitleTextForProbe(data, format, response.ContentType);
+                var decodedText = DecodeSubtitleTextForProbe(readResult.Data, format, response.ContentType);
 
-                return SubtitleContentAnalyzer.Analyze(data.Length, truncated, decodedText, format);
+                return SubtitleContentAnalyzer.Analyze(readResult.Data.Length, readResult.Truncated, decodedText, format);
             }
             catch (OperationCanceledException)
             {
@@ -412,13 +417,12 @@ namespace Emby.MeiamSub.Thunder
             }
         }
 
-        private static async Task<byte[]> ReadBytesWithLimitAsync(
+        private static async Task<ProbeReadResult> ReadBytesWithLimitAsync(
             Stream source,
             int maxBytes,
-            CancellationToken cancellationToken,
-            out bool truncated)
+            CancellationToken cancellationToken)
         {
-            truncated = false;
+            var truncated = false;
             using (var ms = new MemoryStream())
             {
                 var buffer = new byte[16384];
@@ -446,7 +450,11 @@ namespace Emby.MeiamSub.Thunder
                     }
                 }
 
-                return ms.ToArray();
+                return new ProbeReadResult
+                {
+                    Data = ms.ToArray(),
+                    Truncated = truncated
+                };
             }
         }
 
