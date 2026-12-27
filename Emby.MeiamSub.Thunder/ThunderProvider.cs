@@ -22,12 +22,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml.Linq;
 
 namespace Emby.MeiamSub.Thunder
 {
     /// <summary>
     /// 迅雷看看字幕提供程序
-    /// 负责与迅雷 API 进行交互，通过 CID (Content ID)、多级清洗关键词与视频时长比对精准匹配并下载字幕。
+    /// 支持 CID 哈希、欧美多级清洗查询、本地 NFO 演员提取、日期 ±1 天容错与视频时长加权重排。
     /// </summary>
     public class ThunderProvider : ISubtitleProvider, IHasOrder
     {
@@ -47,9 +48,6 @@ namespace Emby.MeiamSub.Thunder
 
         public string Name => "MeiamSub.Thunder";
 
-        /// <summary>
-        /// 支持电影、剧集
-        /// </summary>
         public IEnumerable<VideoContentType> SupportedMediaTypes => new[] { VideoContentType.Movie, VideoContentType.Episode };
         #endregion
 
@@ -144,30 +142,41 @@ namespace Emby.MeiamSub.Thunder
                     stopWatch.Stop();
                 }
 
-                // 1) 解析文件名特征：若原文件名符合欧美 Scene 命名，优先用原文件名解析（防止被中文刮削元数据覆盖）
+                // 1) 解析文件名特征（欧美 Scene 文件名优先，防中文刮削标题覆盖）
                 var parsedFromFile = WesternMatcher.ParseFilename(rawFileName);
                 var parsedInfo = parsedFromFile.IsWesternPattern
                     ? parsedFromFile
                     : WesternMatcher.ParseFilename(movieName);
 
+                // 2) 若判定为欧美格式，读取同目录 NFO 中的演员列表并自动与文件名词条去重
+                if (parsedInfo.IsWesternPattern)
+                {
+                    var nfoActors = TryReadNfoActors(request.MediaPath);
+                    if (nfoActors.Count > 0)
+                    {
+                        WesternMatcher.AttachNfoActors(parsedInfo, nfoActors);
+                    }
+                }
+
                 var runtimeTicks = TryGetRuntimeTicks(request);
                 var isAutomated = TryGetIsAutomated(request);
 
                 _logger.Info(
-                    "{0} Search | Parsed -> Western={1}, Studio={2}, Date={3}, Cleaned={4}, RuntimeSec={5}",
+                    "{0} Search | Parsed -> Western={1}, Studio={2}, Date={3}, Actors=[{4}], Cleaned={5}, RuntimeSec={6}",
                     Name,
                     parsedInfo.IsWesternPattern,
                     parsedInfo.Studio,
                     parsedInfo.ReleaseDateShort,
+                    string.Join(", ", parsedInfo.NfoActors),
                     parsedInfo.CleanedTitle,
                     runtimeTicks.HasValue ? (runtimeTicks.Value / TimeSpan.TicksPerSecond).ToString(CultureInfo.InvariantCulture) : "N/A");
 
-                // 2) 生成多级查询列表（欧美片自动拆分为 厂牌.日期 / 厂牌+演员 / 清洗全名；普通片保持原有查询）
-                var querySpecs = WesternMatcher.BuildMultiLevelQueries(parsedInfo, movieName, !string.IsNullOrEmpty(cid));
+                // 3) 构建两波多级查询（含日期 ±1 天与 NFO 演员兜底）
+                var queryPlan = WesternMatcher.BuildQueryPlan(parsedInfo, movieName, !string.IsNullOrEmpty(cid));
 
-                // 3) 分两波并发查询并按时长与特征重排（命中高置信度时自动早停）
+                // 4) 并发查询、合并去重并重排
                 var rankedResults = await SearchAndRankAsync(
-                    querySpecs,
+                    queryPlan,
                     parsedInfo,
                     cid,
                     runtimeTicks,
@@ -182,6 +191,9 @@ namespace Emby.MeiamSub.Thunder
                     if (format == null) continue;
 
                     var langsDisplay = string.IsNullOrWhiteSpace(item.LangsText) ? "未知" : item.LangsText;
+                    var badgePrefix = string.IsNullOrEmpty(ranked.ShortBadge)
+                        ? $"[{ranked.FinalScore:0}分]"
+                        : $"[{ranked.FinalScore:0}分|{ranked.ShortBadge}]";
 
                     remoteSubtitles.Add(new RemoteSubtitleInfo()
                     {
@@ -192,7 +204,8 @@ namespace Emby.MeiamSub.Thunder
                             Language = request.Language,
                             IsForced = request.IsForced
                         })),
-                        Name = $"[MEIAMSUB] {item.Name} | {langsDisplay} | 迅雷",
+                        // 将得分与核心匹配依据直接写入 Name，确保 Emby 网页与客户端均清晰可见
+                        Name = $"{badgePrefix} {item.Name} | {langsDisplay} | 迅雷",
                         Language = request.Language,
                         Author = "Meiam ",
                         ProviderName = $"{Name}",
@@ -215,7 +228,7 @@ namespace Emby.MeiamSub.Thunder
         }
 
         private async Task<List<RankedCandidate>> SearchAndRankAsync(
-            List<ThunderQuerySpec> querySpecs,
+            QueryPlan queryPlan,
             ParsedMediaInfo parsedInfo,
             string localVideoCid,
             long? videoRuntimeTicks,
@@ -227,20 +240,17 @@ namespace Emby.MeiamSub.Thunder
                 ? (long?)(videoRuntimeTicks.Value / TimeSpan.TicksPerMillisecond)
                 : null;
 
-            // 第一波：前 3 个高优先级查询（含纯片名 + CID 辅助）并发执行
-            var firstWave = querySpecs.Take(3).ToList();
-            var secondWave = querySpecs.Skip(3).ToList();
-
-            await ExecuteWaveAsync(firstWave, localVideoCid, mergedByUrl, cancellationToken);
+            // 第一波：精准日期 + CID + 演员组合
+            await ExecuteWaveAsync(queryPlan.FirstWave, localVideoCid, mergedByUrl, cancellationToken);
 
             var currentRanked = WesternMatcher.RankCandidates(
                 mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs, isAutomatedSearch);
 
-            // 若第一波已经命中 CID 或高置信度匹配，直接早停，不再发多余请求
+            // 若第一波已命中 CID 或高置信度结果，则早停；否则启动第二波（日期 ±1 天 + NFO 演员兜底）
             var hasStrongHit = currentRanked.Any(r => r.IsCidMatch || r.IsHighConfidence);
-            if (!hasStrongHit && secondWave.Count > 0)
+            if (!hasStrongHit && queryPlan.SecondWave.Count > 0)
             {
-                await ExecuteWaveAsync(secondWave, localVideoCid, mergedByUrl, cancellationToken);
+                await ExecuteWaveAsync(queryPlan.SecondWave, localVideoCid, mergedByUrl, cancellationToken);
                 currentRanked = WesternMatcher.RankCandidates(
                     mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs, isAutomatedSearch);
             }
@@ -428,7 +438,7 @@ namespace Emby.MeiamSub.Thunder
         }
         #endregion
 
-        #region 内部方法
+        #region 内部方法与 NFO 读取
 
         public static string Base64Encode(string plainText)
         {
@@ -484,6 +494,107 @@ namespace Emby.MeiamSub.Thunder
             return language;
         }
 
+        private static bool IsNetworkPath(string filePath)
+        {
+            return string.IsNullOrEmpty(filePath) ||
+                   filePath.Contains("://") ||
+                   filePath.StartsWith("smb://", StringComparison.OrdinalIgnoreCase) ||
+                   filePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                   filePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private List<string> TryReadNfoActors(string mediaPath)
+        {
+            var actors = new List<string>();
+            if (IsNetworkPath(mediaPath))
+            {
+                return actors;
+            }
+
+            try
+            {
+                var candidateNfoPaths = new List<string>();
+                var sameNameNfo = Path.ChangeExtension(mediaPath, ".nfo");
+                if (!string.IsNullOrEmpty(sameNameNfo))
+                {
+                    candidateNfoPaths.Add(sameNameNfo);
+                }
+
+                var dir = Path.GetDirectoryName(mediaPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    candidateNfoPaths.Add(Path.Combine(dir, "movie.nfo"));
+                }
+
+                var nfoPath = candidateNfoPaths.FirstOrDefault(File.Exists);
+                if (string.IsNullOrEmpty(nfoPath))
+                {
+                    return actors;
+                }
+
+                var rawXml = File.ReadAllText(nfoPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(rawXml))
+                {
+                    return actors;
+                }
+
+                // 清理 XML 非法控制字符，防止某些刮削器生成的 NFO 解析失败
+                var sanitizedXml = Regex.Replace(rawXml, @"[\x00-\x08\x0B\x0C\x0E-\x1F]", string.Empty);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                try
+                {
+                    var doc = XDocument.Parse(sanitizedXml);
+                    foreach (var actorEl in doc.Descendants().Where(e => e.Name.LocalName.Equals("actor", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var nameEl = actorEl.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("name", StringComparison.OrdinalIgnoreCase));
+                        var actorName = NormalizeActorName(nameEl?.Value);
+                        if (!string.IsNullOrEmpty(actorName) && seen.Add(actorName))
+                        {
+                            actors.Add(actorName);
+                            if (actors.Count >= 5) break;
+                        }
+                    }
+                }
+                catch
+                {
+                    // XML 结构残缺时降级为正则提取 <actor><name>...</name>
+                    var matches = Regex.Matches(
+                        sanitizedXml,
+                        @"<actor\b[^>]*>[\s\S]*?<name\b[^>]*>\s*([^<]{2,60}?)\s*</name>",
+                        RegexOptions.IgnoreCase);
+
+                    foreach (Match m in matches)
+                    {
+                        var actorName = NormalizeActorName(WebUtility.HtmlDecode(m.Groups[1].Value));
+                        if (!string.IsNullOrEmpty(actorName) && seen.Add(actorName))
+                        {
+                            actors.Add(actorName);
+                            if (actors.Count >= 5) break;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn("{0} Search | Read NFO actors failed -> {1}", Name, ex.Message);
+            }
+
+            return actors;
+        }
+
+        private static string NormalizeActorName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var cleaned = Regex.Replace(raw.Trim(), @"\s+", " ");
+            // 仅保留合理长度且非纯数字的演员名
+            if (cleaned.Length < 2 || cleaned.Length > 50 || Regex.IsMatch(cleaned, @"^\d+$"))
+            {
+                return string.Empty;
+            }
+            return cleaned;
+        }
+
         private static long? TryGetRuntimeTicks(SubtitleSearchRequest request)
         {
             if (request == null) return null;
@@ -511,11 +622,7 @@ namespace Emby.MeiamSub.Thunder
 
         private async Task<string> GetCidByFileAsync(string filePath, CancellationToken cancellationToken)
         {
-            if (string.IsNullOrEmpty(filePath) ||
-                filePath.Contains("://") ||
-                filePath.StartsWith("smb://", StringComparison.OrdinalIgnoreCase) ||
-                filePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                filePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            if (IsNetworkPath(filePath))
             {
                 _logger.Warn("Network path detected, skip hash calculation: {0}", filePath);
                 return string.Empty;
@@ -568,7 +675,7 @@ namespace Emby.MeiamSub.Thunder
         }
         #endregion
 
-        #region 欧美精准匹配与时长重排引擎（内置，免改 csproj）
+        #region 欧美精准匹配与时长重排引擎（含 NFO 演员与日期 ±1 天容错）
 
         private sealed class ThunderSearchResponse
         {
@@ -594,10 +701,12 @@ namespace Emby.MeiamSub.Thunder
             public string CleanedTitle { get; set; } = string.Empty;
             public string Studio { get; set; } = string.Empty;
             public string StudioSpaced { get; set; } = string.Empty;
+            public DateTime? ReleaseDate { get; set; }
             public string ReleaseDateShort { get; set; } = string.Empty;
             public string ReleaseDateFull { get; set; } = string.Empty;
             public string ReleaseDateCompact { get; set; } = string.Empty;
             public List<string> CoreTokens { get; set; } = new List<string>();
+            public List<string> NfoActors { get; set; } = new List<string>();
             public bool IsWesternPattern { get; set; }
         }
 
@@ -606,6 +715,12 @@ namespace Emby.MeiamSub.Thunder
             public string Keyword { get; set; } = string.Empty;
             public int Tier { get; set; }
             public bool IncludeCid { get; set; }
+        }
+
+        private sealed class QueryPlan
+        {
+            public List<ThunderQuerySpec> FirstWave { get; set; } = new List<ThunderQuerySpec>();
+            public List<ThunderQuerySpec> SecondWave { get; set; } = new List<ThunderQuerySpec>();
         }
 
         private sealed class ThunderCandidate
@@ -639,6 +754,7 @@ namespace Emby.MeiamSub.Thunder
             public bool IsCidMatch { get; set; }
             public bool IsHighConfidence { get; set; }
             public double? DurationDiffSeconds { get; set; }
+            public string ShortBadge { get; set; } = string.Empty;
             public string SummaryNote { get; set; } = string.Empty;
 
             public RankedCandidate(ThunderCandidate candidate)
@@ -709,6 +825,7 @@ namespace Emby.MeiamSub.Thunder
 
                 if (dateMatch.Success)
                 {
+                    var parsedDate = TryParseDateFromMatch(dateMatch);
                     var y = dateMatch.Groups["year"].Value;
                     var m = dateMatch.Groups["month"].Value;
                     var d = dateMatch.Groups["day"].Value;
@@ -718,6 +835,7 @@ namespace Emby.MeiamSub.Thunder
                         ? (int.Parse(y, CultureInfo.InvariantCulture) >= 70 ? "19" + y : "20" + y)
                         : y;
 
+                    info.ReleaseDate = parsedDate;
                     info.ReleaseDateShort = $"{shortYear}.{m}.{d}";
                     info.ReleaseDateFull = $"{fullYear}.{m}.{d}";
                     info.ReleaseDateCompact = $"{shortYear}{m}{d}";
@@ -778,12 +896,38 @@ namespace Emby.MeiamSub.Thunder
                 return info;
             }
 
-            public static List<ThunderQuerySpec> BuildMultiLevelQueries(ParsedMediaInfo info, string fallbackMovieName, bool hasCid)
+            /// <summary>
+            /// 挂载 NFO 演员名，并从文件名 CoreTokens 中去除与演员重名的词条（避免后续文件名带演员时重复计分）
+            /// </summary>
+            public static void AttachNfoActors(ParsedMediaInfo info, List<string> nfoActors)
             {
-                var queries = new List<ThunderQuerySpec>();
+                if (info == null || nfoActors == null || nfoActors.Count == 0) return;
+
+                info.NfoActors = nfoActors;
+
+                var actorTokenSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var actor in nfoActors)
+                {
+                    foreach (var part in TokenizeMeaningfulWords(NormalizeSeparators(actor)))
+                    {
+                        actorTokenSet.Add(part);
+                    }
+                }
+
+                if (actorTokenSet.Count > 0 && info.CoreTokens.Count > 0)
+                {
+                    info.CoreTokens = info.CoreTokens
+                        .Where(t => !actorTokenSet.Contains(t))
+                        .ToList();
+                }
+            }
+
+            public static QueryPlan BuildQueryPlan(ParsedMediaInfo info, string fallbackMovieName, bool hasCid)
+            {
+                var plan = new QueryPlan();
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                void TryAdd(string keyword, int tier, bool includeCid)
+                void TryAdd(List<ThunderQuerySpec> target, string keyword, int tier, bool includeCid)
                 {
                     var k = Regex.Replace(keyword ?? string.Empty, @"\s+", " ").Trim();
                     var dedupeKey = $"{k}|{(includeCid ? "1" : "0")}";
@@ -791,7 +935,7 @@ namespace Emby.MeiamSub.Thunder
                     {
                         return;
                     }
-                    queries.Add(new ThunderQuerySpec
+                    target.Add(new ThunderQuerySpec
                     {
                         Keyword = k,
                         Tier = tier,
@@ -803,65 +947,107 @@ namespace Emby.MeiamSub.Thunder
                 {
                     var hasStudio = !string.IsNullOrEmpty(info.Studio);
                     var hasDate = !string.IsNullOrEmpty(info.ReleaseDateShort);
+                    var compactStudio = hasStudio ? info.Studio.Replace(" ", ".") : string.Empty;
+                    var primaryActor = info.NfoActors.FirstOrDefault();
+                    var secondaryActor = info.NfoActors.Skip(1).FirstOrDefault();
 
-                    // Tier 1：最精准的 厂牌.YY.MM.DD（同时发纯名称与带 CID 两条，互不干扰）
+                    // ===== 第一波（精准命中，最多 3 条并发）=====
                     if (hasStudio && hasDate)
                     {
-                        var compactStudio = info.Studio.Replace(" ", ".");
-                        var t1 = $"{compactStudio}.{info.ReleaseDateShort}";
-                        TryAdd(t1, 1, false);
-                        if (hasCid) TryAdd(t1, 1, true);
+                        var exactKey = $"{compactStudio}.{info.ReleaseDateShort}";
+                        TryAdd(plan.FirstWave, exactKey, 1, false);
+                        if (hasCid) TryAdd(plan.FirstWave, exactKey, 1, true);
                     }
 
-                    // Tier 2：厂牌 + 日期 + 主演员名
-                    if (hasStudio && hasDate && info.CoreTokens.Count >= 1)
+                    if (hasStudio && hasDate && !string.IsNullOrEmpty(primaryActor))
                     {
-                        var actorHint = string.Join(" ", info.CoreTokens.Take(2));
-                        TryAdd($"{info.Studio} {info.ReleaseDateShort} {actorHint}", 2, false);
+                        TryAdd(plan.FirstWave, $"{info.Studio} {info.ReleaseDateShort} {primaryActor}", 2, false);
+                    }
+                    else if (hasStudio && !string.IsNullOrEmpty(primaryActor))
+                    {
+                        TryAdd(plan.FirstWave, $"{info.Studio} {primaryActor}", 2, false);
+                        if (hasCid && plan.FirstWave.All(q => !q.IncludeCid))
+                        {
+                            TryAdd(plan.FirstWave, $"{info.Studio} {primaryActor}", 1, true);
+                        }
+                    }
+                    else if (hasStudio && hasDate && info.CoreTokens.Count >= 1)
+                    {
+                        var hint = string.Join(" ", info.CoreTokens.Take(2));
+                        TryAdd(plan.FirstWave, $"{info.Studio} {info.ReleaseDateShort} {hint}", 2, false);
                     }
 
-                    // Tier 3：厂牌 + 演员名（应对上传者未写日期或改写年份的情况）
+                    // ===== 第二波（第一波未得高置信度时触发：日期 ±1 天 + NFO 演员兜底，最多 6 条并发）=====
+                    if (hasStudio && info.ReleaseDate.HasValue)
+                    {
+                        var prevDate = info.ReleaseDate.Value.AddDays(-1).ToString("yy.MM.dd", CultureInfo.InvariantCulture);
+                        var nextDate = info.ReleaseDate.Value.AddDays(1).ToString("yy.MM.dd", CultureInfo.InvariantCulture);
+                        TryAdd(plan.SecondWave, $"{compactStudio}.{prevDate}", 2, false);
+                        TryAdd(plan.SecondWave, $"{compactStudio}.{nextDate}", 2, false);
+                    }
+
+                    if (hasStudio && !string.IsNullOrEmpty(primaryActor))
+                    {
+                        // 专门命中迅雷库里“无日期、仅厂牌+演员名”的字幕
+                        TryAdd(plan.SecondWave, $"{info.Studio} {primaryActor}", 3, false);
+                    }
+
+                    if (hasStudio && !string.IsNullOrEmpty(secondaryActor))
+                    {
+                        TryAdd(plan.SecondWave, $"{info.Studio} {secondaryActor}", 3, false);
+                    }
+
+                    if (hasStudio && !string.Equals(info.Studio, info.StudioSpaced, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (hasDate)
+                        {
+                            TryAdd(plan.SecondWave, $"{info.StudioSpaced} {info.ReleaseDateShort}", 3, false);
+                        }
+                        else if (!string.IsNullOrEmpty(primaryActor))
+                        {
+                            TryAdd(plan.SecondWave, $"{info.StudioSpaced} {primaryActor}", 3, false);
+                        }
+                    }
+
                     if (hasStudio && info.CoreTokens.Count >= 1)
                     {
-                        var actorHint = string.Join(" ", info.CoreTokens.Take(3));
-                        TryAdd($"{info.Studio} {actorHint}", 3, false);
-
-                        if (!string.Equals(info.Studio, info.StudioSpaced, StringComparison.OrdinalIgnoreCase))
-                        {
-                            TryAdd(hasDate
-                                ? $"{info.StudioSpaced} {info.ReleaseDateShort}"
-                                : $"{info.StudioSpaced} {actorHint}", 3, false);
-                        }
+                        var titleHint = string.Join(" ", info.CoreTokens.Take(3));
+                        TryAdd(plan.SecondWave, $"{info.Studio} {titleHint}", 4, false);
                     }
 
-                    // Tier 4：清洗后完整标题兜底
                     if (!string.IsNullOrEmpty(info.CleanedTitle))
                     {
-                        TryAdd(info.CleanedTitle, 4, false);
-                        if (hasCid && queries.All(q => !q.IncludeCid))
+                        if (plan.FirstWave.Count == 0)
                         {
-                            TryAdd(info.CleanedTitle, 1, true);
+                            TryAdd(plan.FirstWave, info.CleanedTitle, 1, false);
+                            if (hasCid) TryAdd(plan.FirstWave, info.CleanedTitle, 1, true);
+                        }
+                        else
+                        {
+                            TryAdd(plan.SecondWave, info.CleanedTitle, 4, false);
                         }
                     }
+
+                    plan.SecondWave = plan.SecondWave.Take(6).ToList();
                 }
                 else
                 {
-                    // 非欧美片：优先保持与原版完全一致的查询词，仅补充清洗词和 CID 兜底
+                    // 非欧美片（日系番号、美剧、普通电影）：保持原版查询逻辑
                     var primary = !string.IsNullOrWhiteSpace(fallbackMovieName) ? fallbackMovieName : info.RawFileName;
                     if (!string.IsNullOrWhiteSpace(primary))
                     {
-                        TryAdd(primary, 1, false);
-                        if (hasCid) TryAdd(primary, 1, true);
+                        TryAdd(plan.FirstWave, primary, 1, false);
+                        if (hasCid) TryAdd(plan.FirstWave, primary, 1, true);
                     }
 
                     if (!string.IsNullOrWhiteSpace(info.CleanedTitle) &&
                         !string.Equals(info.CleanedTitle, primary, StringComparison.OrdinalIgnoreCase))
                     {
-                        TryAdd(info.CleanedTitle, 2, false);
+                        TryAdd(plan.SecondWave, info.CleanedTitle, 2, false);
                     }
                 }
 
-                return queries.Take(6).ToList();
+                return plan;
             }
 
             public static List<RankedCandidate> RankCandidates(
@@ -877,6 +1063,7 @@ namespace Emby.MeiamSub.Thunder
                 {
                     double score = 0;
                     var reasons = new List<string>();
+                    var badges = new List<string>();
                     var subNameRaw = item.Name ?? string.Empty;
                     var subNameNormalized = NormalizeForCompare(subNameRaw);
 
@@ -888,6 +1075,7 @@ namespace Emby.MeiamSub.Thunder
                     {
                         score += 100;
                         reasons.Add("CID精确匹配");
+                        badges.Add("CID");
                     }
 
                     // 2. 视频时长比对加权
@@ -904,27 +1092,32 @@ namespace Emby.MeiamSub.Thunder
                         {
                             score += 45;
                             reasons.Add($"时长极准({signedDiffSec:+0;-0;0}s)");
+                            badges.Add($"时长{signedDiffSec:+0;-0;0}s");
                         }
                         else if (absDiffSec <= 15)
                         {
                             score += 35;
                             reasons.Add($"时长吻合({signedDiffSec:+0;-0;0}s)");
+                            badges.Add($"时长{signedDiffSec:+0;-0;0}s");
                         }
                         else if (absDiffSec <= 35)
                         {
                             score += 18;
                             reasons.Add($"时长接近({signedDiffSec:+0;-0;0}s)");
+                            badges.Add($"时长{signedDiffSec:+0;-0;0}s");
                         }
                         else if (absDiffSec <= 75)
                         {
                             score += 4;
                             reasons.Add($"时长偏差({signedDiffSec:+0;-0;0}s)");
+                            badges.Add($"差{absDiffSec:0}s");
                         }
                         else if (signedDiffSec > 75)
                         {
                             score -= signedDiffSec > 180 ? 60 : 35;
                             durationHardConflict = signedDiffSec > 180;
                             reasons.Add($"字幕超长(+{signedDiffSec:0}s)");
+                            badges.Add($"超长+{signedDiffSec:0}s");
                         }
                         else
                         {
@@ -933,11 +1126,13 @@ namespace Emby.MeiamSub.Thunder
                                 score -= 55;
                                 durationHardConflict = true;
                                 reasons.Add($"疑似片段({signedDiffSec:0}s)");
+                                badges.Add("疑似片段");
                             }
                             else if (ratio < 0.70)
                             {
                                 score -= 30;
                                 reasons.Add($"时长偏短({signedDiffSec:0}s)");
+                                badges.Add($"偏短{signedDiffSec:0}s");
                             }
                             else
                             {
@@ -947,15 +1142,15 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 3. 厂牌命中核对
+                    // 3. 厂牌命中核对（隔离 Blacked 与 BlackedRaw、Tushy 与 TushyRaw 误判）
                     var studioMatched = false;
                     if (!string.IsNullOrEmpty(parsedInfo.Studio))
                     {
                         var studioCompact = NormalizeForCompare(parsedInfo.Studio);
                         var studioSpaced = NormalizeForCompare(parsedInfo.StudioSpaced);
                         studioMatched =
-                            (!string.IsNullOrEmpty(studioCompact) && subNameNormalized.IndexOf(studioCompact, StringComparison.Ordinal) >= 0) ||
-                            (!string.IsNullOrEmpty(studioSpaced) && subNameNormalized.IndexOf(studioSpaced, StringComparison.Ordinal) >= 0);
+                            IsStudioMatched(subNameNormalized, studioCompact) ||
+                            (!string.Equals(studioCompact, studioSpaced, StringComparison.Ordinal) && IsStudioMatched(subNameNormalized, studioSpaced));
 
                         if (studioMatched)
                         {
@@ -968,8 +1163,9 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 4. 发布日期核对（命中重奖，冲突重罚）
-                    var dateMatched = false;
+                    // 4. 发布日期核对（支持 ±1 天容错：当天 +35，±1 天 +22，相差 >=2 天 -45）
+                    var dateExactMatched = false;
+                    var dateNearMatched = false;
                     var dateConflicted = false;
                     if (!string.IsNullOrEmpty(parsedInfo.ReleaseDateShort))
                     {
@@ -978,26 +1174,86 @@ namespace Emby.MeiamSub.Thunder
                             subNameRaw.IndexOf(parsedInfo.ReleaseDateFull, StringComparison.OrdinalIgnoreCase) >= 0 ||
                             subNameNormalized.IndexOf(parsedInfo.ReleaseDateCompact, StringComparison.Ordinal) >= 0)
                         {
-                            dateMatched = true;
+                            dateExactMatched = true;
                             score += 35;
                             reasons.Add("日期命中");
+                            badges.Add("日期准");
                         }
                         else if (subDateMatch.Success)
                         {
-                            var sy = subDateMatch.Groups["year"].Value;
-                            var sm = subDateMatch.Groups["month"].Value;
-                            var sd = subDateMatch.Groups["day"].Value;
-                            var subShortDate = $"{(sy.Length == 4 ? sy.Substring(2, 2) : sy)}.{sm}.{sd}";
-                            if (!string.Equals(subShortDate, parsedInfo.ReleaseDateShort, StringComparison.Ordinal))
+                            var subDate = TryParseDateFromMatch(subDateMatch);
+                            if (parsedInfo.ReleaseDate.HasValue && subDate.HasValue)
+                            {
+                                var dayDiff = Math.Abs((subDate.Value.Date - parsedInfo.ReleaseDate.Value.Date).TotalDays);
+                                if (dayDiff <= 1.0)
+                                {
+                                    dateNearMatched = true;
+                                    score += 22;
+                                    reasons.Add($"日期±1天({subDate.Value:yy.MM.dd})");
+                                    badges.Add("日期±1天");
+                                }
+                                else
+                                {
+                                    dateConflicted = true;
+                                    score -= 45;
+                                    reasons.Add($"日期冲突({subDate.Value:yy.MM.dd})");
+                                    badges.Add("日期冲突");
+                                }
+                            }
+                            else
                             {
                                 dateConflicted = true;
                                 score -= 45;
-                                reasons.Add($"日期冲突({subShortDate})");
+                                reasons.Add($"日期冲突({subDateMatch.Value})");
+                                badges.Add("日期冲突");
                             }
                         }
                     }
 
-                    // 5. 演员名与场景标题核心词重合度
+                    // 5. NFO 演员名命中核对（全名命中 +28，姓/名部分命中 +12）
+                    var actorMatched = false;
+                    if (parsedInfo.NfoActors.Count > 0)
+                    {
+                        var fullActorHits = 0;
+                        var partialActorHits = 0;
+
+                        foreach (var actor in parsedInfo.NfoActors)
+                        {
+                            var actorCompact = NormalizeForCompare(actor);
+                            if (actorCompact.Length >= 3 && subNameNormalized.IndexOf(actorCompact, StringComparison.Ordinal) >= 0)
+                            {
+                                fullActorHits++;
+                                continue;
+                            }
+
+                            var parts = TokenizeMeaningfulWords(NormalizeSeparators(actor));
+                            if (parts.Count >= 2 && parts.All(p => subNameNormalized.IndexOf(p.ToLowerInvariant(), StringComparison.Ordinal) >= 0))
+                            {
+                                fullActorHits++;
+                            }
+                            else if (parts.Any(p => p.Length >= 4 && subNameNormalized.IndexOf(p.ToLowerInvariant(), StringComparison.Ordinal) >= 0))
+                            {
+                                partialActorHits++;
+                            }
+                        }
+
+                        if (fullActorHits > 0)
+                        {
+                            actorMatched = true;
+                            score += Math.Min(34.0, 28.0 + (fullActorHits - 1) * 6.0);
+                            reasons.Add($"NFO演员全中({fullActorHits})");
+                            badges.Add("演员准");
+                        }
+                        else if (partialActorHits > 0)
+                        {
+                            actorMatched = true;
+                            score += Math.Min(16.0, partialActorHits * 10.0);
+                            reasons.Add("NFO演员部分命中");
+                            badges.Add("演员近");
+                        }
+                    }
+
+                    // 6. 文件名剩余核心词（标题词/无 NFO 时的演员词）重合度
                     if (parsedInfo.CoreTokens.Count > 0)
                     {
                         var hitCount = 0;
@@ -1012,13 +1268,13 @@ namespace Emby.MeiamSub.Thunder
                         if (hitCount > 0)
                         {
                             var hitRatio = (double)hitCount / parsedInfo.CoreTokens.Count;
-                            var tokenScore = Math.Min(30.0, hitRatio * 24.0 + Math.Min(hitCount, 3) * 2.0);
+                            var tokenScore = Math.Min(26.0, hitRatio * 20.0 + Math.Min(hitCount, 3) * 2.0);
                             score += tokenScore;
                             reasons.Add($"词命中{hitCount}/{parsedInfo.CoreTokens.Count}");
                         }
                     }
 
-                    // 6. 语言、格式与原生评分微调（保留原版偏好简体中文习惯）
+                    // 7. 语言、格式与原生评分微调
                     if (item.LangsText.IndexOf("简体", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         score += 12;
@@ -1044,7 +1300,7 @@ namespace Emby.MeiamSub.Thunder
                         score += 3;
                     }
 
-                    // 欧美片在自动下载模式下过滤掉明确日期冲突、时长严重冲突或低分误匹配
+                    // 欧美片在自动下载模式下拦截明确冲突或低分项
                     if (isAutomatedSearch && parsedInfo.IsWesternPattern && !isCidMatch)
                     {
                         if (dateConflicted || durationHardConflict || score < 30)
@@ -1055,7 +1311,9 @@ namespace Emby.MeiamSub.Thunder
 
                     var isHighConfidence = isCidMatch ||
                         (!dateConflicted && !durationHardConflict &&
-                         ((dateMatched && studioMatched && (!durationDiffSec.HasValue || durationDiffSec.Value <= 35)) ||
+                         ((dateExactMatched && studioMatched && (!durationDiffSec.HasValue || durationDiffSec.Value <= 35)) ||
+                          (dateNearMatched && studioMatched && (actorMatched || (durationDiffSec.HasValue && durationDiffSec.Value <= 20))) ||
+                          (studioMatched && actorMatched && durationDiffSec.HasValue && durationDiffSec.Value <= 20) ||
                           (score >= 78 && durationDiffSec.HasValue && durationDiffSec.Value <= 15)));
 
                     ranked.Add(new RankedCandidate(item)
@@ -1064,6 +1322,7 @@ namespace Emby.MeiamSub.Thunder
                         IsCidMatch = isCidMatch,
                         IsHighConfidence = isHighConfidence,
                         DurationDiffSeconds = durationDiffSec,
+                        ShortBadge = string.Join(" ", badges.Take(3)),
                         SummaryNote = $"匹配分:{score:0} ({(reasons.Count > 0 ? string.Join(", ", reasons) : "模糊匹配")})"
                     });
                 }
@@ -1074,6 +1333,62 @@ namespace Emby.MeiamSub.Thunder
                     .ThenByDescending(r => r.FinalScore)
                     .ThenBy(r => r.DurationDiffSeconds ?? double.MaxValue)
                     .ToList();
+            }
+
+            private static bool IsStudioMatched(string subNameNormalized, string studioCompact)
+            {
+                if (string.IsNullOrEmpty(studioCompact) || string.IsNullOrEmpty(subNameNormalized))
+                {
+                    return false;
+                }
+
+                var searchStart = 0;
+                var studioEndsWithRaw = studioCompact.EndsWith("raw", StringComparison.Ordinal);
+
+                while (searchStart < subNameNormalized.Length)
+                {
+                    var idx = subNameNormalized.IndexOf(studioCompact, searchStart, StringComparison.Ordinal);
+                    if (idx < 0) return false;
+
+                    var afterIdx = idx + studioCompact.Length;
+                    // 若本地厂牌不是 Raw 子厂牌，而字幕命中位置紧跟 "raw"（如 blacked -> blackedraw），跳过本次匹配
+                    if (!studioEndsWithRaw &&
+                        afterIdx + 3 <= subNameNormalized.Length &&
+                        string.Equals(subNameNormalized.Substring(afterIdx, 3), "raw", StringComparison.Ordinal))
+                    {
+                        searchStart = afterIdx;
+                        continue;
+                    }
+
+                    return true;
+                }
+
+                return false;
+            }
+
+            private static DateTime? TryParseDateFromMatch(Match match)
+            {
+                if (match == null || !match.Success) return null;
+
+                var y = match.Groups["year"].Value;
+                var m = match.Groups["month"].Value;
+                var d = match.Groups["day"].Value;
+                var fullYear = y.Length == 2
+                    ? (int.Parse(y, CultureInfo.InvariantCulture) >= 70 ? "19" + y : "20" + y)
+                    : y;
+
+                DateTime parsed;
+                if (DateTime.TryParseExact(
+                    $"{fullYear}-{m}-{d}",
+                    "yyyy-MM-dd",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.None,
+                    out parsed))
+                {
+                    return parsed;
+                }
+
+                return null;
             }
 
             private static string NormalizeSeparators(string input)
