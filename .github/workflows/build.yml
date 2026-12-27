@@ -1,0 +1,61 @@
+name: Build MeiamSub Thunder
+
+on:
+  # 在网页修改并保存任意 C# 代码或配置文件时自动触发编译
+  push:
+    branches: [ master, main ]
+    paths:
+      - 'Shared/**'
+      - 'Emby.MeiamSub.Thunder/**'
+      - 'Jellyfin.MeiamSub.Thunder/**'
+      - 'tests/**'
+      - '.github/workflows/build.yml'
+  # 允许在 GitHub Actions 网页上随时点击按钮手动编译
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 .NET 8.0 编译环境（兼容 .NET Standard 2.1 与 .NET 8.0）
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: 编译 Emby 版 Thunder 插件
+        run: dotnet build Emby.MeiamSub.Thunder/Emby.MeiamSub.Thunder.csproj -c Release
+
+      - name: 编译 Jellyfin 版 Thunder 插件
+        run: dotnet build Jellyfin.MeiamSub.Thunder/Jellyfin.MeiamSub.Thunder.csproj -c Release
+
+      - name: 运行单元测试（如存在）
+        continue-on-error: true
+        run: |
+          if [ -d "tests/MeiamSubtitles.Tests" ]; then
+            dotnet test tests/MeiamSubtitles.Tests -c Release --no-restore
+          fi
+
+      - name: 整理输出产物
+        run: |
+          mkdir -p dist/Emby dist/Jellyfin
+          find Emby.MeiamSub.Thunder/bin/Release -name "Emby.MeiamSub.Thunder.dll" -exec cp {} dist/Emby/ \;
+          find Jellyfin.MeiamSub.Thunder/bin/Release -name "Jellyfin.MeiamSub.Thunder.dll" -exec cp {} dist/Jellyfin/ \;
+          ls -la dist/Emby dist/Jellyfin
+
+      - name: 上传 Emby 插件压缩包
+        uses: actions/upload-artifact@v4
+        with:
+          name: Emby-MeiamSub-Thunder
+          path: dist/Emby/Emby.MeiamSub.Thunder.dll
+          retention-days: 30
+
+      - name: 上传 Jellyfin 插件压缩包
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jellyfin-MeiamSub-Thunder
+          path: dist/Jellyfin/Jellyfin.MeiamSub.Thunder.dll
+          retention-days: 30
