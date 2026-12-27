@@ -28,7 +28,7 @@ namespace Emby.MeiamSub.Thunder
 {
     /// <summary>
     /// 迅雷看看字幕提供程序
-    /// 支持 CID 哈希、欧美多级清洗查询、本地 NFO 演员提取、日期 ±1 天容错与视频时长加权重排。
+    /// 支持 CID 哈希、欧美多级清洗查询、本地 NFO 演员提取、日期 ±1 天容错、视频时长加权，以及并发探测真实文件大小与正文语言。
     /// </summary>
     public class ThunderProvider : ISubtitleProvider, IHasOrder
     {
@@ -36,6 +36,10 @@ namespace Emby.MeiamSub.Thunder
         public const string ASS = "ass";
         public const string SSA = "ssa";
         public const string SRT = "srt";
+
+        private const int MaxProbeConcurrency = 8;
+        private const int ProbeTimeoutMs = 6000;
+        private const int MaxProbeBytes = 2 * 1024 * 1024;
 
         protected readonly ILogger _logger;
         private readonly IJsonSerializer _jsonSerializer;
@@ -174,8 +178,8 @@ namespace Emby.MeiamSub.Thunder
                 // 3) 构建两波多级查询（含日期 ±1 天与 NFO 演员兜底）
                 var queryPlan = WesternMatcher.BuildQueryPlan(parsedInfo, movieName, !string.IsNullOrEmpty(cid));
 
-                // 4) 并发查询、合并去重并重排
-                var rankedResults = await SearchAndRankAsync(
+                // 4) 并发查询、探测字幕文件大小与真实语言，并综合重排
+                var rankedResults = await SearchProbeAndRankAsync(
                     queryPlan,
                     parsedInfo,
                     cid,
@@ -190,10 +194,28 @@ namespace Emby.MeiamSub.Thunder
                     var format = NormalizeFormat(item.Ext);
                     if (format == null) continue;
 
-                    var langsDisplay = string.IsNullOrWhiteSpace(item.LangsText) ? "未知" : item.LangsText;
-                    var badgePrefix = string.IsNullOrEmpty(ranked.ShortBadge)
-                        ? $"[{ranked.FinalScore:0}分]"
-                        : $"[{ranked.FinalScore:0}分|{ranked.ShortBadge}]";
+                    var badgeParts = new List<string> { $"{ranked.FinalScore:0}分" };
+                    string commentExtra;
+
+                    if (ranked.ProbeInfo != null && ranked.ProbeInfo.ProbeSucceeded)
+                    {
+                        badgeParts.Add(ranked.ProbeInfo.LanguageLabel);
+                        badgeParts.Add(ranked.ProbeInfo.SizeDisplay);
+                        commentExtra = $"语言:{ranked.ProbeInfo.LanguageLabel} 大小:{ranked.ProbeInfo.SizeDisplay}";
+                    }
+                    else
+                    {
+                        var fallbackLang = string.IsNullOrWhiteSpace(item.LangsText) ? "未知" : item.LangsText;
+                        badgeParts.Add(fallbackLang);
+                        commentExtra = $"语言:{fallbackLang}(未探测)";
+                    }
+
+                    if (!string.IsNullOrEmpty(ranked.ShortBadge))
+                    {
+                        badgeParts.Add(ranked.ShortBadge);
+                    }
+
+                    var badgePrefix = $"[{string.Join("|", badgeParts)}]";
 
                     remoteSubtitles.Add(new RemoteSubtitleInfo()
                     {
@@ -204,14 +226,13 @@ namespace Emby.MeiamSub.Thunder
                             Language = request.Language,
                             IsForced = request.IsForced
                         })),
-                        // 将得分与核心匹配依据直接写入 Name，确保 Emby 网页与客户端均清晰可见
-                        Name = $"{badgePrefix} {item.Name} | {langsDisplay} | 迅雷",
+                        Name = $"{badgePrefix} {item.Name}",
                         Language = request.Language,
                         Author = "Meiam ",
                         ProviderName = $"{Name}",
                         Format = format,
-                        Comment = $"Format : {format} | {ranked.SummaryNote}",
-                        IsHashMatch = ranked.IsCidMatch || ranked.IsHighConfidence,
+                        Comment = $"Format : {format} | {commentExtra} | {ranked.SummaryNote}",
+                        IsHashMatch = ranked.FinalHashMatch,
                     });
                 }
 
@@ -227,7 +248,7 @@ namespace Emby.MeiamSub.Thunder
             return Array.Empty<RemoteSubtitleInfo>();
         }
 
-        private async Task<List<RankedCandidate>> SearchAndRankAsync(
+        private async Task<List<RankedCandidate>> SearchProbeAndRankAsync(
             QueryPlan queryPlan,
             ParsedMediaInfo parsedInfo,
             string localVideoCid,
@@ -236,6 +257,7 @@ namespace Emby.MeiamSub.Thunder
             CancellationToken cancellationToken)
         {
             var mergedByUrl = new Dictionary<string, ThunderCandidate>(StringComparer.OrdinalIgnoreCase);
+            var probeCache = new Dictionary<string, SubtitleProbeInfo>(StringComparer.OrdinalIgnoreCase);
             long? videoDurationMs = (videoRuntimeTicks.HasValue && videoRuntimeTicks.Value > 0)
                 ? (long?)(videoRuntimeTicks.Value / TimeSpan.TicksPerMillisecond)
                 : null;
@@ -243,19 +265,34 @@ namespace Emby.MeiamSub.Thunder
             // 第一波：精准日期 + CID + 演员组合
             await ExecuteWaveAsync(queryPlan.FirstWave, localVideoCid, mergedByUrl, cancellationToken);
 
-            var currentRanked = WesternMatcher.RankCandidates(
-                mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs, isAutomatedSearch);
+            var wave1Ranked = WesternMatcher.RankCandidates(
+                mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs);
 
-            // 若第一波已命中 CID 或高置信度结果，则早停；否则启动第二波（日期 ±1 天 + NFO 演员兜底）
-            var hasStrongHit = currentRanked.Any(r => r.IsCidMatch || r.IsHighConfidence);
-            if (!hasStrongHit && queryPlan.SecondWave.Count > 0)
+            // 若第一波已有高置信度候选，先探测其前 10 条验证是否真的是中文字幕
+            var hasVerifiedChineseHit = false;
+            if (wave1Ranked.Any(r => r.IsCidMatch || r.IsHighConfidence))
             {
-                await ExecuteWaveAsync(queryPlan.SecondWave, localVideoCid, mergedByUrl, cancellationToken);
-                currentRanked = WesternMatcher.RankCandidates(
-                    mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs, isAutomatedSearch);
+                var wave1Top = wave1Ranked.Take(10).ToList();
+                await ProbeCandidatesAsync(wave1Top, probeCache, cancellationToken);
+                var wave1Verified = WesternMatcher.ApplyProbeResults(wave1Top, probeCache, parsedInfo.IsWesternPattern, isAutomatedSearch: false);
+                hasVerifiedChineseHit = wave1Verified.Any(r =>
+                    r.FinalHashMatch && r.ProbeInfo != null && r.ProbeInfo.IsChinese);
             }
 
-            return currentRanked;
+            // 第一波未拿到“经正文验证的中文高置信度字幕”时，触发第二波兜底
+            if (!hasVerifiedChineseHit && queryPlan.SecondWave.Count > 0)
+            {
+                await ExecuteWaveAsync(queryPlan.SecondWave, localVideoCid, mergedByUrl, cancellationToken);
+            }
+
+            // 全量初排，取前 25 条并发探测真实大小与正文语言（已探测过的直接命中缓存）
+            var combinedRanked = WesternMatcher.RankCandidates(
+                mergedByUrl.Values, parsedInfo, localVideoCid, videoDurationMs);
+
+            var probeTargets = combinedRanked.Take(25).ToList();
+            await ProbeCandidatesAsync(probeTargets, probeCache, cancellationToken);
+
+            return WesternMatcher.ApplyProbeResults(probeTargets, probeCache, parsedInfo.IsWesternPattern, isAutomatedSearch);
         }
 
         private async Task ExecuteWaveAsync(
@@ -283,6 +320,186 @@ namespace Emby.MeiamSub.Thunder
                         mergedByUrl[candidate.Url] = candidate;
                     }
                 }
+            }
+        }
+
+        private async Task ProbeCandidatesAsync(
+            List<RankedCandidate> candidates,
+            Dictionary<string, SubtitleProbeInfo> probeCache,
+            CancellationToken cancellationToken)
+        {
+            var pending = candidates
+                .Where(c => !string.IsNullOrWhiteSpace(c.Candidate.Url) && !probeCache.ContainsKey(c.Candidate.Url))
+                .ToList();
+
+            if (pending.Count == 0) return;
+
+            var sw = Stopwatch.StartNew();
+            using (var semaphore = new SemaphoreSlim(MaxProbeConcurrency))
+            {
+                var tasks = pending.Select(async item =>
+                {
+                    await semaphore.WaitAsync(cancellationToken);
+                    try
+                    {
+                        var info = await ProbeSingleSubtitleAsync(item.Candidate, cancellationToken);
+                        return new KeyValuePair<string, SubtitleProbeInfo>(item.Candidate.Url, info);
+                    }
+                    finally
+                    {
+                        semaphore.Release();
+                    }
+                }).ToArray();
+
+                var results = await Task.WhenAll(tasks);
+                foreach (var kv in results)
+                {
+                    probeCache[kv.Key] = kv.Value;
+                }
+            }
+
+            sw.Stop();
+            var chiCount = pending.Count(c => probeCache.TryGetValue(c.Candidate.Url, out var p) && p.IsChinese);
+            var nonChiCount = pending.Count(c => probeCache.TryGetValue(c.Candidate.Url, out var p) && p.IsConfirmedNonChinese);
+            var invalidCount = pending.Count(c => probeCache.TryGetValue(c.Candidate.Url, out var p) && p.IsInvalid);
+
+            _logger.Info(
+                "{0} Search | Probed {1} subtitles (Took {2}ms) -> Chinese={3}, NonChinese={4}, Invalid={5}",
+                Name, pending.Count, sw.ElapsedMilliseconds, chiCount, nonChiCount, invalidCount);
+        }
+
+        private async Task<SubtitleProbeInfo> ProbeSingleSubtitleAsync(
+            ThunderCandidate candidate,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var response = await _httpClient.GetResponse(new HttpRequestOptions
+                {
+                    Url = candidate.Url,
+                    UserAgent = $"{Name}",
+                    TimeoutMs = ProbeTimeoutMs,
+                    AcceptHeader = "*/*",
+                });
+
+                if (response == null || response.StatusCode != HttpStatusCode.OK || response.Content == null)
+                {
+                    return new SubtitleProbeInfo { ProbeSucceeded = false };
+                }
+
+                byte[] data;
+                bool truncated;
+                using (var content = response.Content)
+                {
+                    data = await ReadBytesWithLimitAsync(content, MaxProbeBytes, cancellationToken, out truncated);
+                }
+
+                var format = NormalizeFormat(candidate.Ext) ?? SRT;
+                var decodedText = DecodeSubtitleTextForProbe(data, format, response.ContentType);
+
+                return SubtitleContentAnalyzer.Analyze(data.Length, truncated, decodedText, format);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn("{0} Search | Probe failed for {1} -> {2}", Name, candidate.Name, ex.Message);
+                return new SubtitleProbeInfo { ProbeSucceeded = false };
+            }
+        }
+
+        private static async Task<byte[]> ReadBytesWithLimitAsync(
+            Stream source,
+            int maxBytes,
+            CancellationToken cancellationToken,
+            out bool truncated)
+        {
+            truncated = false;
+            using (var ms = new MemoryStream())
+            {
+                var buffer = new byte[16384];
+                int totalRead = 0;
+
+                while (totalRead < maxBytes)
+                {
+                    var toRead = Math.Min(buffer.Length, maxBytes - totalRead);
+                    var read = await source.ReadAsync(buffer, 0, toRead, cancellationToken);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    ms.Write(buffer, 0, read);
+                    totalRead += read;
+                }
+
+                if (totalRead >= maxBytes)
+                {
+                    var extra = new byte[1];
+                    if (await source.ReadAsync(extra, 0, 1, cancellationToken) > 0)
+                    {
+                        truncated = true;
+                    }
+                }
+
+                return ms.ToArray();
+            }
+        }
+
+        private static byte[] SanitizeUtf16LeOddTrailingByte(byte[] data)
+        {
+            // 兼容迅雷部分 UTF-16LE 字幕末尾多出一个孤立 0x0A 字节导致严格解码抛异常的情况
+            if (data != null &&
+                data.Length >= 3 &&
+                data[0] == 0xFF &&
+                data[1] == 0xFE &&
+                (data.Length % 2) == 1 &&
+                data[data.Length - 1] == 0x0A)
+            {
+                var trimmed = new byte[data.Length - 1];
+                Buffer.BlockCopy(data, 0, trimmed, 0, trimmed.Length);
+                return trimmed;
+            }
+            return data;
+        }
+
+        private static string DecodeSubtitleTextForProbe(byte[] rawData, string format, string contentType)
+        {
+            if (rawData == null || rawData.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var data = SanitizeUtf16LeOddTrailingByte(rawData);
+
+            // 优先走仓库自带的多编码校验转换（完整覆盖 UTF-8 / UTF-16 / GB18030 / Big5）
+            try
+            {
+                var utf8Bytes = SubtitleContentValidator.ValidateAndConvertToUtf8(data, format, contentType);
+                return Encoding.UTF8.GetString(utf8Bytes);
+            }
+            catch
+            {
+                // 回退宽松解码用于识别错误页或异常编码字幕
+                if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xFE)
+                {
+                    var byteLen = data.Length - 2;
+                    if ((byteLen % 2) == 1) byteLen--;
+                    return byteLen > 0 ? Encoding.Unicode.GetString(data, 2, byteLen) : string.Empty;
+                }
+
+                if (data.Length >= 2 && data[0] == 0xFE && data[1] == 0xFF)
+                {
+                    var byteLen = data.Length - 2;
+                    if ((byteLen % 2) == 1) byteLen--;
+                    return byteLen > 0 ? Encoding.BigEndianUnicode.GetString(data, 2, byteLen) : string.Empty;
+                }
+
+                return Encoding.UTF8.GetString(data);
             }
         }
 
@@ -416,7 +633,7 @@ namespace Emby.MeiamSub.Thunder
                     {
                         await content.CopyToAsync(stream, 81920, cancellationToken);
                     }
-                    var data = stream.ToArray();
+                    var data = SanitizeUtf16LeOddTrailingByte(stream.ToArray());
                     stream.Dispose();
                     var utf8Data = SubtitleContentValidator.ValidateAndConvertToUtf8(data, format, response.ContentType);
 
@@ -538,7 +755,6 @@ namespace Emby.MeiamSub.Thunder
                     return actors;
                 }
 
-                // 清理 XML 非法控制字符，防止某些刮削器生成的 NFO 解析失败
                 var sanitizedXml = Regex.Replace(rawXml, @"[\x00-\x08\x0B\x0C\x0E-\x1F]", string.Empty);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -558,7 +774,6 @@ namespace Emby.MeiamSub.Thunder
                 }
                 catch
                 {
-                    // XML 结构残缺时降级为正则提取 <actor><name>...</name>
                     var matches = Regex.Matches(
                         sanitizedXml,
                         @"<actor\b[^>]*>[\s\S]*?<name\b[^>]*>\s*([^<]{2,60}?)\s*</name>",
@@ -587,7 +802,6 @@ namespace Emby.MeiamSub.Thunder
         {
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
             var cleaned = Regex.Replace(raw.Trim(), @"\s+", " ");
-            // 仅保留合理长度且非纯数字的演员名
             if (cleaned.Length < 2 || cleaned.Length > 50 || Regex.IsMatch(cleaned, @"^\d+$"))
             {
                 return string.Empty;
@@ -675,6 +889,241 @@ namespace Emby.MeiamSub.Thunder
         }
         #endregion
 
+        #region 字幕正文语言与文件大小分析器
+
+        private enum SubtitleLangCategory
+        {
+            Unknown,
+            Invalid,
+            Chinese,
+            ChineseEnglish,
+            ChineseJapanese,
+            English,
+            Japanese,
+            Korean,
+            Russian,
+            Other
+        }
+
+        private sealed class SubtitleProbeInfo
+        {
+            public bool ProbeSucceeded { get; set; }
+            public long SizeBytes { get; set; }
+            public bool SizeTruncated { get; set; }
+            public string SizeDisplay { get; set; } = string.Empty;
+            public SubtitleLangCategory LanguageCategory { get; set; } = SubtitleLangCategory.Unknown;
+            public string LanguageLabel { get; set; } = "未知";
+
+            public bool IsChinese =>
+                ProbeSucceeded &&
+                (LanguageCategory == SubtitleLangCategory.Chinese ||
+                 LanguageCategory == SubtitleLangCategory.ChineseEnglish ||
+                 LanguageCategory == SubtitleLangCategory.ChineseJapanese);
+
+            public bool IsInvalid =>
+                ProbeSucceeded && LanguageCategory == SubtitleLangCategory.Invalid;
+
+            public bool IsConfirmedNonChinese =>
+                ProbeSucceeded &&
+                LanguageCategory != SubtitleLangCategory.Unknown &&
+                LanguageCategory != SubtitleLangCategory.Invalid &&
+                !IsChinese;
+        }
+
+        private static class SubtitleContentAnalyzer
+        {
+            private static readonly Regex SrtTagRegex = new Regex(@"<[^>]{1,60}>|\{[^}]{1,80}\}", RegexOptions.Compiled);
+            private static readonly Regex AssOverrideRegex = new Regex(@"\{[^}]{0,120}\}|\\[Nnh]", RegexOptions.Compiled);
+            private static readonly Regex HtmlPageRegex = new Regex(@"^\s*(?:<!doctype\s+html|<html\b|<head\b|<\?xml\b)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            private static readonly Regex DigitsOnlyRegex = new Regex(@"^\d+$", RegexOptions.Compiled);
+
+            public static SubtitleProbeInfo Analyze(long sizeBytes, bool truncated, string decodedText, string format)
+            {
+                var info = new SubtitleProbeInfo
+                {
+                    ProbeSucceeded = true,
+                    SizeBytes = sizeBytes,
+                    SizeTruncated = truncated,
+                    SizeDisplay = FormatFileSize(sizeBytes, truncated)
+                };
+
+                if (sizeBytes < 64 || string.IsNullOrWhiteSpace(decodedText) || HtmlPageRegex.IsMatch(decodedText))
+                {
+                    info.LanguageCategory = SubtitleLangCategory.Invalid;
+                    info.LanguageLabel = "无效";
+                    return info;
+                }
+
+                var dialogueSample = ExtractDialogueSample(decodedText, format);
+
+                int hanzi = 0;
+                int kana = 0;
+                int hangul = 0;
+                int latin = 0;
+                int cyrillic = 0;
+
+                for (int i = 0; i < dialogueSample.Length; i++)
+                {
+                    var c = dialogueSample[i];
+                    if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
+                    {
+                        hanzi++;
+                    }
+                    else if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF))
+                    {
+                        kana++;
+                    }
+                    else if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF))
+                    {
+                        hangul++;
+                    }
+                    else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                    {
+                        latin++;
+                    }
+                    else if (c >= 0x0400 && c <= 0x04FF)
+                    {
+                        cyrillic++;
+                    }
+                }
+
+                var totalChars = hanzi + kana + hangul + latin + cyrillic;
+                if (totalChars < 15)
+                {
+                    info.LanguageCategory = SubtitleLangCategory.Invalid;
+                    info.LanguageLabel = "无效";
+                    return info;
+                }
+
+                // 优先区分日文与中日双语（日文字幕同样包含大量汉字，必须结合假名比例判断）
+                if (kana >= 15 && (double)kana / (hanzi + kana) >= 0.10)
+                {
+                    if (hanzi >= 40 && hanzi > kana * 2.2)
+                    {
+                        info.LanguageCategory = SubtitleLangCategory.ChineseJapanese;
+                        info.LanguageLabel = "中日双语";
+                    }
+                    else
+                    {
+                        info.LanguageCategory = SubtitleLangCategory.Japanese;
+                        info.LanguageLabel = "日文";
+                    }
+                    return info;
+                }
+
+                if (hanzi >= 15)
+                {
+                    if (latin >= 80 && (double)latin / hanzi >= 1.2)
+                    {
+                        info.LanguageCategory = SubtitleLangCategory.ChineseEnglish;
+                        info.LanguageLabel = "中英双语";
+                    }
+                    else
+                    {
+                        info.LanguageCategory = SubtitleLangCategory.Chinese;
+                        info.LanguageLabel = "中文";
+                    }
+                    return info;
+                }
+
+                if (hangul >= 20)
+                {
+                    info.LanguageCategory = SubtitleLangCategory.Korean;
+                    info.LanguageLabel = "韩文";
+                    return info;
+                }
+
+                if (cyrillic >= 20)
+                {
+                    info.LanguageCategory = SubtitleLangCategory.Russian;
+                    info.LanguageLabel = "俄文";
+                    return info;
+                }
+
+                if (latin >= 30)
+                {
+                    info.LanguageCategory = SubtitleLangCategory.English;
+                    info.LanguageLabel = "英文";
+                    return info;
+                }
+
+                info.LanguageCategory = SubtitleLangCategory.Other;
+                info.LanguageLabel = "其他";
+                return info;
+            }
+
+            private static string ExtractDialogueSample(string text, string format)
+            {
+                const int maxSampleChars = 24000;
+                var sb = new StringBuilder();
+                var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+                var isAssLike = string.Equals(format, ASS, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(format, SSA, StringComparison.OrdinalIgnoreCase) ||
+                                lines.Take(40).Any(l => l.StartsWith("[Script Info]", StringComparison.OrdinalIgnoreCase) ||
+                                                        l.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase));
+
+                if (isAssLike)
+                {
+                    foreach (var rawLine in lines)
+                    {
+                        if (!rawLine.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        var parts = rawLine.Split(new[] { ',' }, 10);
+                        if (parts.Length < 10) continue;
+
+                        var cleaned = AssOverrideRegex.Replace(parts[9], " ");
+                        if (!string.IsNullOrWhiteSpace(cleaned))
+                        {
+                            sb.Append(cleaned).Append(' ');
+                            if (sb.Length >= maxSampleChars) break;
+                        }
+                    }
+
+                    if (sb.Length > 0)
+                    {
+                        return sb.ToString();
+                    }
+                }
+
+                foreach (var rawLine in lines)
+                {
+                    var line = rawLine.Trim();
+                    if (line.Length == 0) continue;
+                    if (line.IndexOf("-->", StringComparison.Ordinal) >= 0) continue;
+                    if (DigitsOnlyRegex.IsMatch(line)) continue;
+                    if (line.StartsWith("WEBVTT", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var cleaned = SrtTagRegex.Replace(line, " ");
+                    if (!string.IsNullOrWhiteSpace(cleaned))
+                    {
+                        sb.Append(cleaned).Append(' ');
+                        if (sb.Length >= maxSampleChars) break;
+                    }
+                }
+
+                return sb.ToString();
+            }
+
+            private static string FormatFileSize(long bytes, bool truncated)
+            {
+                var suffix = truncated ? "+" : string.Empty;
+                if (bytes < 1024)
+                {
+                    return $"{bytes}B{suffix}";
+                }
+                if (bytes < 1024 * 1024)
+                {
+                    return $"{bytes / 1024.0:0.0}KB{suffix}";
+                }
+                return $"{bytes / (1024.0 * 1024.0):0.00}MB{suffix}";
+            }
+        }
+        #endregion
+
         #region 欧美精准匹配与时长重排引擎（含 NFO 演员与日期 ±1 天容错）
 
         private sealed class ThunderSearchResponse
@@ -750,12 +1199,17 @@ namespace Emby.MeiamSub.Thunder
         private sealed class RankedCandidate
         {
             public ThunderCandidate Candidate { get; }
+            public double BaseScore { get; set; }
             public double FinalScore { get; set; }
             public bool IsCidMatch { get; set; }
             public bool IsHighConfidence { get; set; }
+            public bool FinalHashMatch { get; set; }
+            public bool DateConflicted { get; set; }
+            public bool DurationHardConflict { get; set; }
             public double? DurationDiffSeconds { get; set; }
             public string ShortBadge { get; set; } = string.Empty;
             public string SummaryNote { get; set; } = string.Empty;
+            public SubtitleProbeInfo ProbeInfo { get; set; }
 
             public RankedCandidate(ThunderCandidate candidate)
             {
@@ -798,6 +1252,7 @@ namespace Emby.MeiamSub.Thunder
 
             private static readonly HashSet<string> StopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
+                "in", "on", "at", "to", "of", "by", "as", "is", "it", "be", "my", "me", "up", "no", "so", "an", "or",
                 "the", "and", "for", "with", "from", "into", "that", "this", "your", "her", "his",
                 "she", "him", "you", "are", "was", "not", "but", "all", "new", "hot", "big", "part", "vol"
             };
@@ -896,9 +1351,6 @@ namespace Emby.MeiamSub.Thunder
                 return info;
             }
 
-            /// <summary>
-            /// 挂载 NFO 演员名，并从文件名 CoreTokens 中去除与演员重名的词条（避免后续文件名带演员时重复计分）
-            /// </summary>
             public static void AttachNfoActors(ParsedMediaInfo info, List<string> nfoActors)
             {
                 if (info == null || nfoActors == null || nfoActors.Count == 0) return;
@@ -951,7 +1403,7 @@ namespace Emby.MeiamSub.Thunder
                     var primaryActor = info.NfoActors.FirstOrDefault();
                     var secondaryActor = info.NfoActors.Skip(1).FirstOrDefault();
 
-                    // ===== 第一波（精准命中，最多 3 条并发）=====
+                    // ===== 第一波 =====
                     if (hasStudio && hasDate)
                     {
                         var exactKey = $"{compactStudio}.{info.ReleaseDateShort}";
@@ -977,7 +1429,7 @@ namespace Emby.MeiamSub.Thunder
                         TryAdd(plan.FirstWave, $"{info.Studio} {info.ReleaseDateShort} {hint}", 2, false);
                     }
 
-                    // ===== 第二波（第一波未得高置信度时触发：日期 ±1 天 + NFO 演员兜底，最多 6 条并发）=====
+                    // ===== 第二波（日期 ±1 天 + NFO 演员兜底）=====
                     if (hasStudio && info.ReleaseDate.HasValue)
                     {
                         var prevDate = info.ReleaseDate.Value.AddDays(-1).ToString("yy.MM.dd", CultureInfo.InvariantCulture);
@@ -988,7 +1440,6 @@ namespace Emby.MeiamSub.Thunder
 
                     if (hasStudio && !string.IsNullOrEmpty(primaryActor))
                     {
-                        // 专门命中迅雷库里“无日期、仅厂牌+演员名”的字幕
                         TryAdd(plan.SecondWave, $"{info.Studio} {primaryActor}", 3, false);
                     }
 
@@ -1032,7 +1483,6 @@ namespace Emby.MeiamSub.Thunder
                 }
                 else
                 {
-                    // 非欧美片（日系番号、美剧、普通电影）：保持原版查询逻辑
                     var primary = !string.IsNullOrWhiteSpace(fallbackMovieName) ? fallbackMovieName : info.RawFileName;
                     if (!string.IsNullOrWhiteSpace(primary))
                     {
@@ -1054,8 +1504,7 @@ namespace Emby.MeiamSub.Thunder
                 IEnumerable<ThunderCandidate> candidates,
                 ParsedMediaInfo parsedInfo,
                 string localVideoCid,
-                long? videoDurationMs,
-                bool isAutomatedSearch)
+                long? videoDurationMs)
             {
                 var ranked = new List<RankedCandidate>();
 
@@ -1142,7 +1591,7 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 3. 厂牌命中核对（隔离 Blacked 与 BlackedRaw、Tushy 与 TushyRaw 误判）
+                    // 3. 厂牌命中核对
                     var studioMatched = false;
                     if (!string.IsNullOrEmpty(parsedInfo.Studio))
                     {
@@ -1163,7 +1612,7 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 4. 发布日期核对（支持 ±1 天容错：当天 +35，±1 天 +22，相差 >=2 天 -45）
+                    // 4. 发布日期核对（±1 天容错）
                     var dateExactMatched = false;
                     var dateNearMatched = false;
                     var dateConflicted = false;
@@ -1210,7 +1659,7 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 5. NFO 演员名命中核对（全名命中 +28，姓/名部分命中 +12）
+                    // 5. NFO 演员名命中核对
                     var actorMatched = false;
                     if (parsedInfo.NfoActors.Count > 0)
                     {
@@ -1253,7 +1702,7 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 6. 文件名剩余核心词（标题词/无 NFO 时的演员词）重合度
+                    // 6. 文件名剩余核心词重合度
                     if (parsedInfo.CoreTokens.Count > 0)
                     {
                         var hitCount = 0;
@@ -1274,7 +1723,7 @@ namespace Emby.MeiamSub.Thunder
                         }
                     }
 
-                    // 7. 语言、格式与原生评分微调
+                    // 7. 基础加分
                     if (item.LangsText.IndexOf("简体", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         score += 12;
@@ -1300,15 +1749,6 @@ namespace Emby.MeiamSub.Thunder
                         score += 3;
                     }
 
-                    // 欧美片在自动下载模式下拦截明确冲突或低分项
-                    if (isAutomatedSearch && parsedInfo.IsWesternPattern && !isCidMatch)
-                    {
-                        if (dateConflicted || durationHardConflict || score < 30)
-                        {
-                            continue;
-                        }
-                    }
-
                     var isHighConfidence = isCidMatch ||
                         (!dateConflicted && !durationHardConflict &&
                          ((dateExactMatched && studioMatched && (!durationDiffSec.HasValue || durationDiffSec.Value <= 35)) ||
@@ -1316,20 +1756,100 @@ namespace Emby.MeiamSub.Thunder
                           (studioMatched && actorMatched && durationDiffSec.HasValue && durationDiffSec.Value <= 20) ||
                           (score >= 78 && durationDiffSec.HasValue && durationDiffSec.Value <= 15)));
 
+                    var rounded = Math.Round(score, 1);
                     ranked.Add(new RankedCandidate(item)
                     {
-                        FinalScore = Math.Round(score, 1),
+                        BaseScore = rounded,
+                        FinalScore = rounded,
                         IsCidMatch = isCidMatch,
                         IsHighConfidence = isHighConfidence,
+                        FinalHashMatch = isCidMatch || isHighConfidence,
+                        DateConflicted = dateConflicted,
+                        DurationHardConflict = durationHardConflict,
                         DurationDiffSeconds = durationDiffSec,
                         ShortBadge = string.Join(" ", badges.Take(3)),
-                        SummaryNote = $"匹配分:{score:0} ({(reasons.Count > 0 ? string.Join(", ", reasons) : "模糊匹配")})"
+                        SummaryNote = $"初评:{rounded:0} ({(reasons.Count > 0 ? string.Join(", ", reasons) : "模糊匹配")})"
                     });
                 }
 
                 return ranked
                     .OrderByDescending(r => r.IsCidMatch)
                     .ThenByDescending(r => r.IsHighConfidence)
+                    .ThenByDescending(r => r.BaseScore)
+                    .ThenBy(r => r.DurationDiffSeconds ?? double.MaxValue)
+                    .ToList();
+            }
+
+            /// <summary>
+            /// 结合正文探测结果（文件大小 + 真实语言）进行二次加权、过滤与最终排序
+            /// </summary>
+            public static List<RankedCandidate> ApplyProbeResults(
+                List<RankedCandidate> candidates,
+                Dictionary<string, SubtitleProbeInfo> probeCache,
+                bool isWesternPattern,
+                bool isAutomatedSearch)
+            {
+                var output = new List<RankedCandidate>(candidates.Count);
+
+                foreach (var item in candidates)
+                {
+                    SubtitleProbeInfo probe;
+                    probeCache.TryGetValue(item.Candidate.Url, out probe);
+                    item.ProbeInfo = probe;
+
+                    var adjustedScore = item.BaseScore;
+                    var finalHashMatch = item.IsCidMatch || item.IsHighConfidence;
+
+                    if (probe != null && probe.ProbeSucceeded)
+                    {
+                        if (probe.IsInvalid)
+                        {
+                            adjustedScore -= 80;
+                            finalHashMatch = false;
+                        }
+                        else if (probe.IsChinese)
+                        {
+                            adjustedScore += 25;
+                            // 小于 1KB 的字幕通常是缺字或仅含广告行的残缺文件
+                            if (probe.SizeBytes < 1024)
+                            {
+                                adjustedScore -= 15;
+                            }
+                        }
+                        else if (probe.IsConfirmedNonChinese)
+                        {
+                            // Emby 请求中文时，实测非中文字幕重度降权且禁止触发自动下载哈希匹配
+                            adjustedScore -= 60;
+                            finalHashMatch = false;
+                        }
+                    }
+
+                    item.FinalScore = Math.Round(adjustedScore, 1);
+                    item.FinalHashMatch = finalHashMatch;
+
+                    // 自动下载模式下：拦截无效文件、实测非中文字幕、以及欧美明显冲突项
+                    if (isAutomatedSearch)
+                    {
+                        if (probe != null && (probe.IsInvalid || probe.IsConfirmedNonChinese))
+                        {
+                            continue;
+                        }
+
+                        if (isWesternPattern && !item.IsCidMatch)
+                        {
+                            if (item.DateConflicted || item.DurationHardConflict || item.BaseScore < 30)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+
+                    output.Add(item);
+                }
+
+                return output
+                    .OrderByDescending(r => r.ProbeInfo != null && r.ProbeInfo.IsChinese)
+                    .ThenByDescending(r => r.FinalHashMatch)
                     .ThenByDescending(r => r.FinalScore)
                     .ThenBy(r => r.DurationDiffSeconds ?? double.MaxValue)
                     .ToList();
@@ -1351,7 +1871,6 @@ namespace Emby.MeiamSub.Thunder
                     if (idx < 0) return false;
 
                     var afterIdx = idx + studioCompact.Length;
-                    // 若本地厂牌不是 Raw 子厂牌，而字幕命中位置紧跟 "raw"（如 blacked -> blackedraw），跳过本次匹配
                     if (!studioEndsWithRaw &&
                         afterIdx + 3 <= subNameNormalized.Length &&
                         string.Equals(subNameNormalized.Substring(afterIdx, 3), "raw", StringComparison.Ordinal))
